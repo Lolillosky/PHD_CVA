@@ -284,6 +284,16 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
   if num_asian_dates < 2:
     raise ValueError('init_time_array must contain at least two dates')
 
+  if current_geom_average is not None:
+
+    num_obs_sofar = torch.sum((product_dates < ccr_dates[0])) - 1
+    current_prod = (current_geom_average) ** (num_assets * num_obs_sofar)
+
+  else:
+    current_prod = torch.tensor(1.0)
+
+
+
   # Precompute deterministic terms for each valuation date.
   mu = torch.zeros(len(ccr_dates), device=price_history.device, dtype=price_history.dtype)
   V = torch.zeros_like(mu)
