@@ -234,3 +234,112 @@ def basket_geom_asian_vectorized(init_time_array, risk_free_rate, num_assets,
     return option_values.unsqueeze(-1)
 
   return option_values
+
+
+
+def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
+                                 assets_vol, assets_correl, price_history, IsCall,
+                                 ccr_dates, product_dates, product_indexes,
+                                 current_geom_average=None, first_fixing=None,
+                                 device=None, dtype=None,
+                                 keep_feature_dim=True):
+  '''
+  Inputs:
+  -------
+  * ccr_dates (array(float)): array of ccr dates.
+  * product_dates (array(float)): array of product dates.
+  * risk_free_rate (float): risk free rate
+  * num_assets (int): number of underlying assets.
+  * assets_vol (array(float)): array of indiv assets vols.
+  * assets_correl (array(float, float)): matrix of correlations
+  * price_history (array): fixing history with RNN-style shape
+    (simulations, time, assets).
+  * IsCall (bool): True if call option, False if put option
+  * keep_feature_dim (bool): when True, return (simulations, time, 1). When
+    False, return (simulations, time).
+  Outputs:
+  --------
+  * Option values with RNN-style shape (simulations, time, 1), or
+    (simulations, time) when keep_feature_dim is False.
+  '''
+
+  device, dtype = resolve_device_dtype(device, dtype)
+
+  ccr_dates = torch.as_tensor(ccr_dates, device=device, dtype=dtype)
+  product_dates = torch.as_tensor(product_dates, device=device, dtype=dtype)
+  assets_vol = torch.as_tensor(assets_vol, device=device, dtype=dtype)
+  assets_correl = torch.as_tensor(assets_correl, device=device, dtype=dtype)
+  risk_free_rate = torch.as_tensor(risk_free_rate, device=device, dtype=dtype)
+  price_history = torch.as_tensor(price_history, device=device, dtype=dtype)
+
+  num_asian_dates = product_dates.numel() -1
+
+  if price_history.ndim != 3:
+    raise ValueError('price_history must have shape (simulations, time, assets)')
+
+  if price_history.shape[2] != num_assets:
+    raise ValueError('num_assets does not match price_history.shape[2]')
+
+
+  if num_asian_dates < 2:
+    raise ValueError('init_time_array must contain at least two dates')
+
+  # Precompute deterministic terms for each valuation date.
+  mu = torch.zeros(len(ccr_dates), device=price_history.device, dtype=price_history.dtype)
+  V = torch.zeros_like(mu)
+
+  drift_sum = torch.sum(risk_free_rate - 0.5 * assets_vol * assets_vol)
+
+  diag_vol = torch.diag(assets_vol.reshape(-1))
+  cov_matrix = torch.matmul(diag_vol, torch.matmul(assets_correl, diag_vol))
+
+  for value_date_index in range(ccr_dates.numel()):
+    pending_times_array = product_dates[value_date_index+1:] - product_dates[value_date_index]
+    if pending_times_array.numel() == 0:
+      continue
+
+    mu[value_date_index] = drift_sum * torch.sum(pending_times_array) / (num_assets * (num_asian_dates - 1))
+
+    xx, yy = torch.meshgrid(pending_times_array, pending_times_array, indexing='ij')
+    z = torch.minimum(xx, yy)
+    V[value_date_index] = torch.sum(cov_matrix) * torch.sum(z) / (
+        num_assets * num_assets * (num_asian_dates - 1) * (num_asian_dates - 1)
+    )
+
+  rel_prices = price_history / price_history[:, 0:1, :]
+
+  # Product over historical fixings up to each valuation date.
+  hist_factor = torch.ones((price_history.shape[0], num_asian_dates), device=price_history.device, dtype=price_history.dtype)
+  cum_hist = torch.cumprod(rel_prices[:, 1:, :], dim=1)
+  hist_factor[:, 1:] = torch.pow(
+      torch.prod(cum_hist, dim=2),
+      1.0 / (num_assets * (num_asian_dates - 1)),
+  )
+
+  # Factor from known current fixing at each valuation date.
+  per_date_asset_prod = torch.prod(rel_prices, dim=2)
+  remaining_fixings = (num_asian_dates - 1) - torch.arange(num_asian_dates, device=price_history.device, dtype=price_history.dtype)
+  current_exponent = remaining_fixings / (num_assets * (num_asian_dates - 1))
+  current_factor = torch.pow(per_date_asset_prod, current_exponent.unsqueeze(0))
+
+  forward = hist_factor * current_factor * torch.exp((mu + 0.5 * V).unsqueeze(0))
+
+  remaining_maturity = init_time_array[-1] - init_time_array
+  vol_per_date = torch.sqrt(V / torch.clamp(remaining_maturity, min=1e-12))
+
+  option_values = black_vectorized(
+      forward,
+      1.0,
+      remaining_maturity.unsqueeze(0),
+      risk_free_rate,
+      vol_per_date.unsqueeze(0),
+      IsCall,
+      device=price_history.device,
+      dtype=price_history.dtype,
+  )
+
+  if keep_feature_dim:
+    return option_values.unsqueeze(-1)
+
+  return option_values
+
