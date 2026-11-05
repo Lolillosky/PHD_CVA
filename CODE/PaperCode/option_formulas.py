@@ -1,3 +1,5 @@
+from turtle import pen
+
 import torch
 from torch_config import resolve_device_dtype, standard_normal_cdf
 
@@ -286,8 +288,12 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
 
   if current_geom_average is not None:
 
-    num_obs_sofar = torch.sum((product_dates < ccr_dates[0])) - 1
-    current_prod = (current_geom_average) ** (num_assets * num_obs_sofar)
+    num_obs_sofar = torch.sum((product_dates <= ccr_dates[0])) - 1
+
+    if num_obs_sofar > 0:
+      current_prod = (current_geom_average) ** (num_assets * num_obs_sofar)
+    else:
+      current_prod = torch.tensor(1.0)
 
   else:
     current_prod = torch.tensor(1.0)
@@ -304,7 +310,14 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
   cov_matrix = torch.matmul(diag_vol, torch.matmul(assets_correl, diag_vol))
 
   for value_date_index in range(ccr_dates.numel()):
-    pending_times_array = product_dates[value_date_index+1:] - product_dates[value_date_index]
+
+    pending_product_dates = product_dates[product_dates > ccr_dates[value_date_index]]
+
+    if product_dates[0] > ccr_dates[value_date_index]: 
+      pending_times_array = pending_product_dates - product_dates[0]
+    else:
+      pending_times_array = pending_product_dates - ccr_dates[value_date_index]
+      
     if pending_times_array.numel() == 0:
       continue
 
