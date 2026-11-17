@@ -241,7 +241,7 @@ def basket_geom_asian_vectorized(init_time_array, risk_free_rate, num_assets,
 
 def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
                                  assets_vol, assets_correl, price_history, IsCall,
-                                 ccr_dates, product_dates, product_indexes,
+                                 ccr_dates, ccr_indexes, product_dates, product_indexes,
                                  current_geom_average=None, first_fixing=None,
                                  device=None, dtype=None,
                                  keep_feature_dim=True):
@@ -273,6 +273,10 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
   assets_correl = torch.as_tensor(assets_correl, device=device, dtype=dtype)
   risk_free_rate = torch.as_tensor(risk_free_rate, device=device, dtype=dtype)
   price_history = torch.as_tensor(price_history, device=device, dtype=dtype)
+  first_fixing = torch.as_tensor(first_fixing, device=device, dtype=dtype) if first_fixing is not None else None
+
+  relevant_price_history_product_dates = price_history[:, product_indexes]
+  relevant_price_history_ccr_dates = price_history[:, ccr_indexes]
 
   num_asian_dates = product_dates.numel() -1
 
@@ -288,7 +292,7 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
 
   if current_geom_average is not None:
 
-    num_obs_sofar = torch.sum((product_dates <= ccr_dates[0])) - 1
+    num_obs_sofar = len(product_dates[product_dates <= ccr_dates[0]]) - 1
 
     if num_obs_sofar > 0:
       current_prod = (current_geom_average) ** (num_assets * num_obs_sofar)
@@ -313,7 +317,7 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
 
     pending_product_dates = product_dates[product_dates > ccr_dates[value_date_index]]
 
-    if product_dates[0] > ccr_dates[value_date_index]: 
+    if product_dates[0] > ccr_dates[value_date_index]: # Forward start product as of valuation date
       pending_times_array = pending_product_dates - product_dates[0]
     else:
       pending_times_array = pending_product_dates - ccr_dates[value_date_index]
@@ -329,10 +333,17 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
         num_assets * num_assets * (num_asian_dates - 1) * (num_asian_dates - 1)
     )
 
-  rel_prices = price_history / price_history[:, 0:1, :]
+  if product_dates[0] < ccr_dates[0] and first_fixing is not None:
+    rel_prices_product_dates = relevant_price_history_product_dates / first_fixing
+    rel_prices_ccr_dates = relevant_price_history_ccr_dates / first_fixing
+  else:
+    rel_prices_product_dates = relevant_price_history_product_dates / relevant_price_history_product_dates[:, 0:1, :]
+    rel_prices_ccr_dates = relevant_price_history_ccr_dates /  relevant_price_history_product_dates[:, 0:1, :]
 
-  # Product over historical fixings up to each valuation date.
-  hist_factor = torch.ones((price_history.shape[0], num_asian_dates), device=price_history.device, dtype=price_history.dtype)
+  remaining_asian_dates = num_asian_dates - len(product_dates[product_dates > ccr_dates[value_date_index]])
+
+  # Product over historical fixings up to each fixing date.
+  hist_factor = torch.ones((price_history.shape[0], remaining_asian_dates), device=price_history.device, dtype=price_history.dtype)
   cum_hist = torch.cumprod(rel_prices[:, 1:, :], dim=1)
   hist_factor[:, 1:] = torch.pow(
       torch.prod(cum_hist, dim=2),
