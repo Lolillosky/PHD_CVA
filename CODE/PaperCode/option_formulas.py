@@ -244,12 +244,13 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
                                  ccr_dates, ccr_indexes, product_dates, product_indexes,
                                  current_geom_average=None, first_fixing=None,
                                  device=None, dtype=None,
-                                 keep_feature_dim=True):
+                                 keep_feature_dim=True, strike=1.0):
   '''
   Inputs:
   -------
   * ccr_dates (array(float)): array of ccr dates.
-  * product_dates (array(float)): array of product dates.
+  * product_dates (array(float)): full contractual schedule, including the reference fixing.
+  * product_indexes: simulation indexes for the full schedule or its nonnegative dates.
   * risk_free_rate (float): risk free rate
   * num_assets (int): number of underlying assets.
   * assets_vol (array(float)): array of indiv assets vols.
@@ -257,6 +258,7 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
   * price_history (array): fixing history with RNN-style shape
     (simulations, time, assets).
   * IsCall (bool): True if call option, False if put option
+  * strike (float): strike on the normalized geometric average (1.0 = 100%).
   * keep_feature_dim (bool): when True, return (simulations, time, 1). When
     False, return (simulations, time).
   Outputs:
@@ -277,6 +279,11 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
 
   relevant_price_history_product_dates = price_history[:, product_indexes]
   relevant_price_history_ccr_dates = price_history[:, ccr_indexes]
+  indexed_product_dates = product_dates
+  if relevant_price_history_product_dates.shape[1] != product_dates.numel():
+    indexed_product_dates = product_dates[product_dates >= 0]
+    if relevant_price_history_product_dates.shape[1] != indexed_product_dates.numel():
+      raise ValueError('product_indexes must align with all product dates or their nonnegative subset')
 
   num_asian_dates = product_dates.numel() -1
 
@@ -287,15 +294,16 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
     raise ValueError('num_assets does not match price_history.shape[2]')
 
 
-  if num_asian_dates < 2:
-    raise ValueError('init_time_array must contain at least two dates')
+  if num_asian_dates < 1:
+    raise ValueError('product_dates must contain a reference date and at least one averaging date')
 
+  # We assume that current_geom_average does not include t=0 fixing if there is a product date on that date. 
   if current_geom_average is not None:
 
-    num_obs_sofar = len(product_dates[product_dates <= ccr_dates[0]]) - 1
+    num_obs_sofar = len(product_dates[product_dates < ccr_dates[0]]) - 1
 
     if num_obs_sofar > 0:
-      current_prod = (current_geom_average) ** (num_assets * num_obs_sofar)
+      current_prod = current_geom_average ** (num_obs_sofar / num_asian_dates)
     else:
       current_prod = torch.tensor(1.0)
 
@@ -304,18 +312,53 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
 
 
 
-  # Precompute deterministic terms for each valuation date.
+  # Initialize deterministic terms for each valuation date \mu and V.
   mu = torch.zeros(len(ccr_dates), device=price_history.device, dtype=price_history.dtype)
   V = torch.zeros_like(mu)
 
   drift_sum = torch.sum(risk_free_rate - 0.5 * assets_vol * assets_vol)
 
+
   diag_vol = torch.diag(assets_vol.reshape(-1))
   cov_matrix = torch.matmul(diag_vol, torch.matmul(assets_correl, diag_vol))
 
+  # Compute relative prices wrt each assets fixing
+  if product_dates[0] <= ccr_dates[0] and first_fixing is not None:
+    rel_prices_product_dates = relevant_price_history_product_dates / first_fixing
+    rel_prices_ccr_dates = relevant_price_history_ccr_dates / first_fixing
+  else:
+    rel_prices_product_dates = relevant_price_history_product_dates / relevant_price_history_product_dates[:, 0:1, :]
+    rel_prices_ccr_dates = relevant_price_history_ccr_dates /  relevant_price_history_product_dates[:, 0:1, :]
+
+  simulated_fixing_mask = (indexed_product_dates >= ccr_dates[0]) & (indexed_product_dates > product_dates[0])
+  simulated_fixing_dates = indexed_product_dates[simulated_fixing_mask]
+  future_cum_product_in_product_dates = torch.exp(
+      torch.log(rel_prices_product_dates[:, simulated_fixing_mask, :]).sum(dim=2).cumsum(dim=1)
+      / (num_assets * num_asian_dates)
+  )
+
+  rel_prices_ccr_dates[:,ccr_dates < product_dates[0],:] = 1
+
+  product_in_ccr_dates = torch.prod(rel_prices_ccr_dates, dim=2) 
+
+
+  # Compute deterministic terms for each valuation date \mu and V and cummulative products on each ccr observation date.
+
+  future_cum_product_in_ccr_dates = torch.zeros(price_history.shape[0], ccr_dates.numel(), device=device, dtype=dtype)
+
   for value_date_index in range(ccr_dates.numel()):
 
-    pending_product_dates = product_dates[product_dates > ccr_dates[value_date_index]]
+    last_product_date_index = torch.searchsorted(simulated_fixing_dates, ccr_dates[value_date_index], right=True) - 1
+
+    if last_product_date_index >= 0:
+      future_cum_product_in_ccr_dates[:, value_date_index] = future_cum_product_in_product_dates[:, last_product_date_index]
+    else:
+      future_cum_product_in_ccr_dates[:, value_date_index] = 1.0
+
+    averaging_dates = product_dates[1:]
+    pending_product_dates = averaging_dates[averaging_dates > ccr_dates[value_date_index]]
+
+    product_in_ccr_dates[:,value_date_index] = product_in_ccr_dates[:,value_date_index] ** (len(pending_product_dates) / (num_assets * num_asian_dates))
 
     if product_dates[0] > ccr_dates[value_date_index]: # Forward start product as of valuation date
       pending_times_array = pending_product_dates - product_dates[0]
@@ -325,45 +368,25 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
     if pending_times_array.numel() == 0:
       continue
 
-    mu[value_date_index] = drift_sum * torch.sum(pending_times_array) / (num_assets * (num_asian_dates - 1))
+    mu[value_date_index] = drift_sum * torch.sum(pending_times_array) / (num_assets * num_asian_dates)
 
     xx, yy = torch.meshgrid(pending_times_array, pending_times_array, indexing='ij')
     z = torch.minimum(xx, yy)
     V[value_date_index] = torch.sum(cov_matrix) * torch.sum(z) / (
-        num_assets * num_assets * (num_asian_dates - 1) * (num_asian_dates - 1)
-    )
+        num_assets * num_assets * num_asian_dates * num_asian_dates)
+    
+ 
 
-  if product_dates[0] < ccr_dates[0] and first_fixing is not None:
-    rel_prices_product_dates = relevant_price_history_product_dates / first_fixing
-    rel_prices_ccr_dates = relevant_price_history_ccr_dates / first_fixing
-  else:
-    rel_prices_product_dates = relevant_price_history_product_dates / relevant_price_history_product_dates[:, 0:1, :]
-    rel_prices_ccr_dates = relevant_price_history_ccr_dates /  relevant_price_history_product_dates[:, 0:1, :]
+  forward = (current_prod * future_cum_product_in_ccr_dates)* product_in_ccr_dates * torch.exp((mu + 0.5 * V).unsqueeze(0))
 
-  remaining_asian_dates = num_asian_dates - len(product_dates[product_dates > ccr_dates[value_date_index]])
+  time_to_payment = product_dates[-1] - ccr_dates
+  remaining_maturity = time_to_payment.clamp_min(0)
 
-  # Product over historical fixings up to each fixing date.
-  hist_factor = torch.ones((price_history.shape[0], remaining_asian_dates), device=price_history.device, dtype=price_history.dtype)
-  cum_hist = torch.cumprod(rel_prices[:, 1:, :], dim=1)
-  hist_factor[:, 1:] = torch.pow(
-      torch.prod(cum_hist, dim=2),
-      1.0 / (num_assets * (num_asian_dates - 1)),
-  )
-
-  # Factor from known current fixing at each valuation date.
-  per_date_asset_prod = torch.prod(rel_prices, dim=2)
-  remaining_fixings = (num_asian_dates - 1) - torch.arange(num_asian_dates, device=price_history.device, dtype=price_history.dtype)
-  current_exponent = remaining_fixings / (num_assets * (num_asian_dates - 1))
-  current_factor = torch.pow(per_date_asset_prod, current_exponent.unsqueeze(0))
-
-  forward = hist_factor * current_factor * torch.exp((mu + 0.5 * V).unsqueeze(0))
-
-  remaining_maturity = init_time_array[-1] - init_time_array
   vol_per_date = torch.sqrt(V / torch.clamp(remaining_maturity, min=1e-12))
 
   option_values = black_vectorized(
       forward,
-      1.0,
+      strike,
       remaining_maturity.unsqueeze(0),
       risk_free_rate,
       vol_per_date.unsqueeze(0),
@@ -372,8 +395,56 @@ def basket_geom_asian_vectorized_generalized(risk_free_rate, num_assets,
       dtype=price_history.dtype,
   )
 
+  # Black returns undiscounted intrinsic value when variance is zero.
+  discount = torch.exp(-risk_free_rate * remaining_maturity)
+  option_values = torch.where(V == 0, option_values * discount, option_values)
+  option_values = option_values.masked_fill(time_to_payment < 0, 0.0)
+
   if keep_feature_dim:
     return option_values.unsqueeze(-1)
 
   return option_values
 
+
+class BasketGeomAsian:
+  def __init__(
+      self, risk_free_rate, num_assets, assets_vol, assets_correl,
+      IsCall, ccr_dates, ccr_indexes, product_dates,
+      product_indexes, current_geom_average=None, first_fixing=None,
+      device=None, dtype=None, keep_feature_dim=True, strike=1.0,
+  ):
+    self.risk_free_rate = risk_free_rate
+    self.num_assets = num_assets
+    self.assets_vol = assets_vol
+    self.assets_correl = assets_correl
+    self.IsCall = IsCall
+    self.ccr_dates = ccr_dates
+    self.ccr_indexes = ccr_indexes
+    self.product_dates = product_dates
+    self.product_indexes = product_indexes
+    self.current_geom_average = current_geom_average
+    self.first_fixing = first_fixing
+    self.device = device
+    self.dtype = dtype
+    self.keep_feature_dim = keep_feature_dim
+    self.strike = strike
+
+  def calc_NPV_paths(self, price_history):
+    return basket_geom_asian_vectorized_generalized(
+        self.risk_free_rate, self.num_assets, self.assets_vol,
+        self.assets_correl, price_history, self.IsCall,
+        self.ccr_dates, self.ccr_indexes, self.product_dates,
+        self.product_indexes, self.current_geom_average, self.first_fixing,
+        device=self.device, dtype=self.dtype,
+        keep_feature_dim=self.keep_feature_dim, strike=self.strike,
+    )
+
+
+class ClosedFormPortfolio:
+  def __init__(self, pricers):
+    self.pricers = pricers
+
+  def calc_NPV_paths(self, price_history):
+    if not self.pricers:
+      raise ValueError("The portfolio must contain at least one pricer")
+    return sum(pricer.calc_NPV_paths(price_history) for pricer in self.pricers)

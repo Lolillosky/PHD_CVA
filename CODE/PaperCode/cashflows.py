@@ -184,12 +184,13 @@ class GeometricBasketAsianCashflows:
         
 class CashFlowsHandler:
 
-    def __init__(self, ccr_dates, cashflow_object_list, device=None, dtype=None):
+    def __init__(self, risk_free_rate, ccr_dates, cashflow_object_list, device=None, dtype=None):
 
 
         self.device, self.dtype = resolve_device_dtype(device, dtype)
         self.ccr_dates = torch.as_tensor(ccr_dates, device=self.device, dtype=self.dtype)
 
+        self.risk_free_rate = torch.tensor(risk_free_rate, device=device, dtype=dtype)
         self.cashflow_object_list = cashflow_object_list
 
         # Build the simulation date grid, the ccr indexes and product indexes for each cash flow
@@ -238,10 +239,9 @@ class CashFlowsHandler:
         return simulation_dates, ccr_indexes
     
         
-    def compute_cashflows(self, risk_free_rate, asset_prices):
+    def compute_cashflows(self, asset_prices):
 
 
-        risk_free_rate = torch.as_tensor(risk_free_rate, device=self.device, dtype=self.dtype)
         cashflows_matrix = torch.zeros((asset_prices.shape[0], asset_prices.shape[1]), device=self.device, dtype=self.dtype)
 
 
@@ -255,14 +255,14 @@ class CashFlowsHandler:
     
         indexes = torch.searchsorted(self.ccr_dates, self.simulation_dates, right=True) -1
 
-        discount_cash_flows_to_previous_ccr_date = cashflows_matrix * torch.exp(-risk_free_rate * (self.simulation_dates - self.ccr_dates[indexes]))
+        discount_cash_flows_to_previous_ccr_date = cashflows_matrix * torch.exp(-self.risk_free_rate * (self.simulation_dates - self.ccr_dates[indexes]))
 
         sum_discounted_cf_ccr_intervals = torch.zeros((cashflows_matrix.shape[0], len(self.ccr_dates)),dtype=cashflows_matrix.dtype, device=cashflows_matrix.device)
 
         sum_discounted_cf_ccr_intervals.index_add_(1, indexes, discount_cash_flows_to_previous_ccr_date)
 
 
-        discounts = torch.exp(-risk_free_rate * (self.ccr_dates - self.ccr_dates[0]))
+        discounts = torch.exp(-self.risk_free_rate * (self.ccr_dates - self.ccr_dates[0]))
         sum_discounted_cf_ccr = sum_discounted_cf_ccr_intervals  * discounts
 
         sum_discounted_cf_ccr = (

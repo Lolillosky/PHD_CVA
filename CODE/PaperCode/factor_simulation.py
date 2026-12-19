@@ -11,7 +11,6 @@ class RiskFactorSimulator:
         drift_array,
         volatility_array,
         correl_matrix,
-        time_steps,
         device=None,
         dtype=None,
     ):
@@ -24,10 +23,8 @@ class RiskFactorSimulator:
         self.volatility_array = torch.as_tensor(volatility_array, dtype=self.dtype, device=self.device)
         self.correl_matrix = torch.as_tensor(correl_matrix, dtype=self.dtype, device=self.device)
 
-        self.time_steps = torch.as_tensor(time_steps, dtype=self.dtype, device=self.device)
 
-
-    def simulate_paths(self, num_sims: int) -> torch.Tensor:
+    def simulate_paths(self, num_sims: int, time_steps) -> torch.Tensor:
         """
         Simulate GBM paths for all risk factors with correlated Brownian increments.
 
@@ -44,7 +41,7 @@ class RiskFactorSimulator:
         # --- time increments (handles irregular / odd time grids) ---
         # time_steps: shape (num_steps,), e.g. [0, 0.25, 0.5, 1.0, 1.5]
     
-        delta_t = self.time_steps[1:] - self.time_steps[:-1]          # shape: (num_steps,)
+        delta_t = time_steps[1:] - time_steps[:-1]          # shape: (num_steps,)
         num_steps = delta_t.shape[0]
 
         # --- Cholesky factor of correlation matrix ---
@@ -83,6 +80,7 @@ class RiskFactorSimulator:
     def simulate_paths_with_bridge(
         self,
         num_sims: int,
+        time_steps,
         pivot_step_idx: int,
         spot_at_pivot: torch.Tensor,
     ) -> torch.Tensor:
@@ -99,7 +97,7 @@ class RiskFactorSimulator:
         num_sims : int
             Number of Monte Carlo paths.
         pivot_step_idx : int
-            Index into `self.time_steps` (0-based) that defines the pivot time t_pivot.
+            Index into `time_steps` (0-based) that defines the pivot time t_pivot.
             The bridge covers steps 0 … pivot_step_idx (inclusive).
             The forward simulation covers steps pivot_step_idx+1 … num_steps-1.
         spot_at_pivot : torch.Tensor, shape (num_sims, num_risk_factors) or (num_risk_factors,)
@@ -112,7 +110,7 @@ class RiskFactorSimulator:
             Full simulated paths over all time steps.
         """
         dev, dt = self.device, self.dtype
-        num_steps = len(self.time_steps)
+        num_steps = len(time_steps)
 
         if pivot_step_idx < 0 or pivot_step_idx > num_steps-1:
             raise ValueError(
@@ -222,17 +220,18 @@ class RiskFactorSimulator:
     
     def simulate_same_path_up_do_date(  self,
         num_sims: int,
+        time_steps,
         pivot_step_idx: int,
     ) -> torch.Tensor:
         
-        num_steps = len(self.time_steps)
+        num_steps = len(time_steps)
         if pivot_step_idx < 0 or pivot_step_idx > num_steps-1:
             raise ValueError(
                 f"pivot_step_idx={pivot_step_idx} out of range [0, {num_steps - 1}]."
             )
     
 
-        delta_t = self.time_steps[1:] - self.time_steps[:-1]          # shape: (num_steps,)
+        delta_t = time_steps[1:] - time_steps[:-1]          # shape: (num_steps,)
         num_steps = delta_t.shape[0]
 
         # --- Cholesky factor of correlation matrix ---
